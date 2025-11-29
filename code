@@ -1,0 +1,264 @@
+//esp8266 with built in oled. reads/enrolls a fingerprint
+// and drives pin d1 or d0 high accordingly. fingerprint sensor on D7 and D8
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <Adafruit_Fingerprint.h>
+#include <SoftwareSerial.h>
+
+// OLED setup
+#define SCREEN_WIDTH 128
+#define SCREEN_HEIGHT 64
+#define OLED_RESET -1
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, OLED_RESET);
+
+// Fingerprint sensor setup
+#define FP_RX D7   // Sensor TX → ESP8266 D7 (GPIO13)
+#define FP_TX D8   // Sensor RX → ESP8266 D8 (GPIO15)
+SoftwareSerial fpSerial(FP_RX, FP_TX);
+Adafruit_Fingerprint finger = Adafruit_Fingerprint(&fpSerial);
+
+// Access control output (relay/lock)
+#define ACCESS_PIN D0   // GPIO16 → relay/lock
+
+// External LEDs
+#define LED_GREEN D1    // GPIO5 → green LED
+#define LED_RED   D2    // GPIO4 → red LED
+
+// --- Helper: Permanent Centered Title ---
+void drawTitle() {
+  const char* title = "HamHacks Access";
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.getTextBounds(title, 0, 0, &x1, &y1, &w, &h);
+  int x = (SCREEN_WIDTH - w) / 2;
+  display.setCursor(x, 2);   // fixed Y for yellow band
+  display.print(title);
+}
+
+void setup() {
+  Serial.begin(115200);
+  Wire.begin(12, 14);  // SDA = GPIO12 (D6), SCL = GPIO14 (D5)
+
+  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
+    Serial.println("OLED init failed");
+    while(true);
+  }
+
+  pinMode(ACCESS_PIN, OUTPUT);
+  digitalWrite(ACCESS_PIN, LOW);
+
+  pinMode(LED_GREEN, OUTPUT);
+  pinMode(LED_RED, OUTPUT);
+  digitalWrite(LED_GREEN, LOW);
+  digitalWrite(LED_RED, LOW);
+
+  splashScreen();
+
+  finger.begin(57600);
+  delay(100);
+
+  if (finger.verifyPassword()) {
+    Serial.println("Fingerprint sensor ready");
+    showCenteredMessage("READY", 2);
+    Serial.println("Type 'enroll <ID>' in Serial Monitor to add a new finger.");
+  } else {
+    Serial.println("Sensor not found");
+    showCenteredMessage("ERROR", 2);
+    while(true);
+  }
+}
+
+void loop() {
+  if (Serial.available()) {
+    String cmd = Serial.readStringUntil('\n');
+    cmd.trim();
+    Serial.print("DEBUG: Received command -> '");
+    Serial.print(cmd);
+    Serial.println("'");
+
+    if (cmd.startsWith("enroll") || cmd.startsWith("enrol")) {
+      int id = cmd.substring(6).toInt();
+      Serial.print("DEBUG: Parsed ID = ");
+      Serial.println(id);
+      if (id > 0) {
+        enrollFinger(id);
+      } else {
+        Serial.println("DEBUG: Invalid ID. Use: enroll <number>");
+      }
+    } else {
+      Serial.println("DEBUG: Command not recognized.");
+    }
+  }
+
+  int id = getFingerprintID();
+
+  if (id == -2) {
+    showCenteredMessage("PLACE FINGER", 1);
+    delay(200);
+  } else if (id >= 0) {
+    showScanningAnimation();
+    showAccessGranted(id);
+    digitalWrite(ACCESS_PIN, HIGH);
+    delay(3000);
+    digitalWrite(ACCESS_PIN, LOW);
+  } else {
+    showScanningAnimation();
+    showAccessDenied();
+    delay(2000);
+  }
+}
+
+// --- Fingerprint logic ---
+int getFingerprintID() {
+  int result = finger.getImage();
+  if (result == FINGERPRINT_NOFINGER) return -2;
+  if (result != FINGERPRINT_OK) return -1;
+
+  result = finger.image2Tz();
+  if (result != FINGERPRINT_OK) return -1;
+
+  result = finger.fingerSearch();
+  if (result != FINGERPRINT_OK) return -1;
+
+  return finger.fingerID;
+}
+
+// --- Enrollment function ---
+void enrollFinger(int id) {
+  Serial.print("DEBUG: Starting enrollment for ID #");
+  Serial.println(id);
+
+  int p = -1;
+  showCenteredMessage("PLACE FINGER", 1);
+  while (p != FINGERPRINT_OK) {
+    p = finger.getImage();
+  }
+  Serial.println("DEBUG: First image captured");
+  p = finger.image2Tz(1);
+  if (p != FINGERPRINT_OK) { Serial.println("DEBUG: Error converting first image"); return; }
+
+  Serial.println("DEBUG: Remove finger");
+  showCenteredMessage("REMOVE FINGER", 1);
+  delay(2000);
+  while (finger.getImage() != FINGERPRINT_NOFINGER);
+
+  Serial.println("DEBUG: Place same finger again");
+  showCenteredMessage("PLACE AGAIN", 1);
+  p = -1;
+  while (p != FINGERPRINT_OK) {
+    p = finger.getImage();
+  }
+  Serial.println("DEBUG: Second image captured");
+  p = finger.image2Tz(2);
+  if (p != FINGERPRINT_OK) { Serial.println("DEBUG: Error converting second image"); return; }
+
+  p = finger.createModel();
+  if (p != FINGERPRINT_OK) { Serial.println("DEBUG: Error creating model"); return; }
+
+  p = finger.storeModel(id);
+  if (p == FINGERPRINT_OK) {
+    Serial.println("DEBUG: Finger enrolled successfully!");
+    showCenteredMessage("ENROLLED", 2);
+  } else {
+    Serial.println("DEBUG: Failed to store fingerprint");
+    showCenteredMessage("FAILED", 2);
+  }
+}
+
+// --- OLED helper functions ---
+void splashScreen() {
+  display.clearDisplay();
+  drawTitle();
+  display.setTextSize(2);
+  display.setCursor(20, 30);
+  display.print("READY");
+  display.display();
+  delay(2000);
+}
+
+void showCenteredMessage(const char* msg, uint8_t textSize) {
+  display.clearDisplay();
+  drawTitle();
+  display.setTextSize(textSize);
+  display.setTextColor(SSD1306_WHITE);
+
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(msg, 0, 0, &x1, &y1, &w, &h);
+
+  int x = (SCREEN_WIDTH - w) / 2;
+  int y = (SCREEN_HEIGHT - h) / 2;
+  display.setCursor(x, y);
+  display.print(msg);
+  display.display();
+}
+
+void showScanningAnimation() {
+  display.clearDisplay();
+  drawTitle();
+  display.setTextSize(1);
+  display.setCursor(20, 20);
+  display.print("SCANNING...");
+  for (int i = 0; i <= SCREEN_WIDTH; i += 8) {
+    display.fillRect(0, 40, i, 10, SSD1306_WHITE);
+    display.display();
+    delay(40);
+  }
+}
+
+// --- Chunky Tick and X ---
+void drawChunkyTick() {
+  for (int offset = 0; offset < 6; offset++) {
+    display.drawLine(30+offset, 40, 50+offset, 60, SSD1306_WHITE);
+    display.drawLine(50+offset, 60, 90+offset, 20, SSD1306_WHITE);
+  }
+}
+
+void drawChunkyX() {
+  for (int offset = 0; offset < 6; offset++) {
+    display.drawLine(40+offset, 20, 90+offset, 60, SSD1306_WHITE);
+    display.drawLine(90-offset, 20, 40-offset, 60, SSD1306_WHITE);
+  }
+}
+
+void showAccessGranted(int id) {
+  display.clearDisplay();
+  drawTitle();
+
+  drawChunkyTick();
+
+  display.setTextSize(1);
+  display.setCursor(10, 55);
+  display.print("ID: ");
+  display.print(id);
+
+  display.display();
+
+  // LED feedback
+  finger.LEDcontrol(FINGERPRINT_LED_ON);
+  digitalWrite(LED_GREEN, HIGH);
+  delay(1000);
+  finger.LEDcontrol(FINGERPRINT_LED_FLASHING);
+  delay(2000);
+  finger.LEDcontrol(FINGERPRINT_LED_OFF);
+  digitalWrite(LED_GREEN, LOW);
+}
+
+void showAccessDenied() {
+  display.clearDisplay();
+  drawTitle();
+
+  drawChunkyX();
+
+  display.display();
+
+  // LED feedback
+  finger.LEDcontrol(FINGERPRINT_LED_FLASHING);
+  digitalWrite(LED_RED, HIGH);
+  delay(2000);
+  finger.LEDcontrol(FINGERPRINT_LED_OFF);
+  digitalWrite(LED_RED, LOW);
+}
